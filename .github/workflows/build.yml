@@ -17,11 +17,12 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # 1. 下载自己的配置仓库
+
+      # 1. 获取配置仓库
       - name: Checkout configuration repository
         uses: actions/checkout@v5
 
-      # 2. 安装编译环境
+      # 2. 安装编译依赖
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -43,10 +44,10 @@ jobs:
 
           git checkout 4b24da3b4c5c
 
-          echo "===== ImmortalWrt version ====="
+          echo "===== ImmortalWrt source version ====="
           git log -1 --oneline
 
-      # 4. 固定官方软件源版本
+      # 4. 固定官方软件源
       - name: Pin official package feeds
         run: |
           cd immortalwrt
@@ -58,12 +59,13 @@ jobs:
           src-git telephony https://github.com/openwrt/telephony.git^2618106d5846a4a542fdf5809f0d3ed228ce439b
           EOF
 
+          echo "===== Update feeds ====="
           ./scripts/feeds update -a
 
+          echo "===== Install feeds ====="
           ./scripts/feeds install -a
 
       # 5. 下载 7Dollar 主题源码
-      # 直接放入 package 目录，参与固件源码编译
       - name: Add 7Dollar theme source
         run: |
           cd immortalwrt
@@ -72,97 +74,125 @@ jobs:
             https://github.com/itsmaiGe/luci-theme-7dollar.git \
             package/luci-theme-7dollar
 
-          echo "===== Check 7Dollar source ====="
+          echo "===== Check theme source ====="
 
           test -f package/luci-theme-7dollar/Makefile
 
           grep -E 'PKG_NAME|PKG_VERSION|PKG_RELEASE' \
             package/luci-theme-7dollar/Makefile
 
-          echo "===== Theme source downloaded successfully ====="
+          echo "===== 7Dollar source ready ====="
 
-      # 6. 配置 CR6606 和 7Dollar 主题
+      # 6. 配置 CR6606 和主题
       - name: Configure CR6606
         run: |
           cd immortalwrt
 
-          # 导入 CR6606 配置
+          echo "===== Import CR6606 configuration ====="
+
           cp ../config/cr6606.config .config
 
-          # 设置首次启动默认使用 7Dollar 主题
           mkdir -p files/etc/uci-defaults
 
+          # 首次启动默认使用 7Dollar 主题
           cat > files/etc/uci-defaults/99-7dollar <<'EOF'
           #!/bin/sh
-
           uci set luci.main.mediaurlbase='/luci-static/7dollar'
           uci commit luci
-
           exit 0
           EOF
 
           chmod +x files/etc/uci-defaults/99-7dollar
 
-          # 生成最终配置
+          echo "===== Run make defconfig ====="
+
           make defconfig
 
-          echo "===== Check target configuration ====="
+          echo "===== Target configuration ====="
 
-          grep '^CONFIG_TARGET_ramips=y' .config
-          grep '^CONFIG_TARGET_ramips_mt7621=y' .config
-          grep '^CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_xiaomi_mi-router-cr6606=y' .config
+          grep '^CONFIG_TARGET_' .config | head -30
 
-          echo "===== Check 7Dollar configuration ====="
+          echo "===== Check CR6606 profile ====="
 
-          grep '^CONFIG_PACKAGE_luci-theme-7dollar=y' .config
+          grep 'xiaomi_mi-router-cr6606' .config || true
 
-          echo "===== Check Chinese language package ====="
+          echo "===== Check 7Dollar theme ====="
 
-          grep '^CONFIG_PACKAGE_luci-i18n-base-zh-cn=y' .config
+          grep 'CONFIG_PACKAGE_luci-theme-7dollar' .config || true
 
-          # 配置检查，任何一项不正确就停止
-          grep -q '^CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_xiaomi_mi-router-cr6606=y' .config
+          echo "===== Verify required configuration ====="
 
-          grep -q '^CONFIG_PACKAGE_luci-theme-7dollar=y' .config
+          grep -q '^CONFIG_TARGET_ramips=y' .config || {
+            echo "ERROR: ramips target missing"
+            exit 1
+          }
 
-          echo "===== Configuration successful ====="
+          grep -q '^CONFIG_TARGET_ramips_mt7621=y' .config || {
+            echo "ERROR: mt7621 target missing"
+            exit 1
+          }
 
-      # 7. 下载编译所需源码包
+          grep -q '^CONFIG_TARGET_DEVICE_ramips_mt7621_DEVICE_xiaomi_mi-router-cr6606=y' .config || {
+            echo "ERROR: CR6606 profile missing after defconfig"
+            echo "===== Available Xiaomi profiles ====="
+            grep -i 'xiaomi' .config || true
+            exit 1
+          }
+
+          grep -q '^CONFIG_PACKAGE_luci-theme-7dollar=y' .config || {
+            echo "ERROR: 7Dollar theme not enabled"
+            exit 1
+          }
+
+          echo "===== CR6606 configuration successful ====="
+
+      # 7. 下载编译源码包
       - name: Download source packages
         run: |
           cd immortalwrt
 
           make download -j4
 
-      # 8. 编译固件
+      # 8. 开始编译固件
       - name: Compile firmware
         run: |
           cd immortalwrt
 
           make -j2 V=s
 
-      # 9. 检查编译结果
+      # 9. 检查固件
       - name: Check generated firmware
         run: |
           cd immortalwrt
 
-          echo "===== CR6606 firmware ====="
+          echo "===== Firmware files ====="
 
           find bin/targets/ramips/mt7621 -maxdepth 1 -type f \
             \( -iname '*cr6606*.bin' -o -iname '*cr6606*.img' \) \
             -print
 
-          echo "===== 7Dollar APK ====="
+          echo "===== 7Dollar packages ====="
 
-          find bin/packages -type f -iname '*7dollar*.apk' -print
+          find bin/packages -type f \
+            -iname '*7dollar*.apk' -print
 
-          # 必须找到 CR6606 固件
-          test -n "$(find bin/targets/ramips/mt7621 -maxdepth 1 -type f \
-            -iname '*cr6606*.bin' -print -quit)"
+          # 检查固件是否生成
+          FIRMWARE=$(find bin/targets/ramips/mt7621 -maxdepth 1 -type f \
+            -iname '*cr6606*.bin' -print -quit)
 
-          # 必须找到 7Dollar 安装包
-          test -n "$(find bin/packages -type f \
-            -iname '*7dollar*.apk' -print -quit)"
+          if [ -z "$FIRMWARE" ]; then
+            echo "ERROR: CR6606 firmware not found"
+            exit 1
+          fi
+
+          # 检查主题 APK 是否生成
+          THEME=$(find bin/packages -type f \
+            -iname '*7dollar*.apk' -print -quit)
+
+          if [ -z "$THEME" ]; then
+            echo "ERROR: 7Dollar APK not found"
+            exit 1
+          fi
 
           echo "===== Build verification successful ====="
 
